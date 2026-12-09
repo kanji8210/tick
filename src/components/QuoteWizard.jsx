@@ -30,6 +30,7 @@ const GET_POLICIES = `
         agentHasInsurerAgreement
         policyCountries
         policyDayPremiums { from to premium usdPremium exchangeRate }
+        policyAgeBands { minAge maxAge type value appliesTo covered }
         regions { nodes { name slug } }
       }
     }
@@ -80,7 +81,7 @@ const fmtUSD = (n) =>
 const fmtRate = (n) =>
   Number(n || 0).toLocaleString('en-KE', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 
-const getUsdMeta = (bracket, passengers = 1) => {
+const getUsdMeta = (bracket, passengers = 1, ageRatio = 1) => {
   if (!bracket) return null;
   const rate = Number(bracket.exchangeRate || 0);
   const usdPerPerson = Number(bracket.usdPremium);
@@ -88,7 +89,7 @@ const getUsdMeta = (bracket, passengers = 1) => {
   return {
     rate,
     usdPerPerson,
-    usdTotal: usdPerPerson * Number(passengers || 1),
+    usdTotal: usdPerPerson * Number(ageRatio || 1) * Number(passengers || 1),
   };
 };
 
@@ -188,6 +189,53 @@ const isSeniorPolicy = (policy) => {
   const tags = String(policy.policyFeatureTags || '').toLowerCase();
   const benefits = String(policy.policyBenefits || '').toLowerCase();
   return title.includes('senior') || tags.includes('senior') || benefits.includes('senior');
+};
+
+/* ── Insurer age bands (TICK-07) ──
+   Mirrors Maljani_Age_Bands::price_travellers on the server so the price shown is the
+   price charged. Bands arrive already filtered to the plan's region, in matching order. */
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+
+const ageOnDate = (dob, onDate) => {
+  if (!dob) return null;
+  const birth = new Date(dob);
+  const on = onDate ? new Date(onDate) : new Date();
+  if (Number.isNaN(birth.getTime()) || Number.isNaN(on.getTime()) || birth > on) return null;
+  let age = on.getFullYear() - birth.getFullYear();
+  const m = on.getMonth() - birth.getMonth();
+  if (m < 0 || (m === 0 && on.getDate() < birth.getDate())) age -= 1;
+  return age;
+};
+
+const applyAgeBand = (base, band) => {
+  if (!band) return base;
+  const v = Number(band.value || 0);
+  let price;
+  if (band.type === 'discount') price = base * (1 - v / 100);
+  else if (band.type === 'flat') price = base + v;
+  else price = base * (1 + v / 100);
+  return Math.max(0, round2(price));
+};
+
+/** Returns { perPerson, ageRatio, notCovered: [ages] } for a plan's base per-person price. */
+const priceWithAgeBands = (policy, base, dobs, passengers, departure) => {
+  const pax = Math.max(1, Number(passengers || 1));
+  const bands = policy?.policyAgeBands || [];
+  if (base === null || base === undefined || !bands.length) {
+    return { perPerson: base, ageRatio: 1, notCovered: [] };
+  }
+  const saleType = pax > 1 ? 'family' : 'individual';
+  const notCovered = [];
+  let total = 0;
+  for (let i = 0; i < pax; i += 1) {
+    const age = ageOnDate(dobs[i], departure);
+    const band = age === null ? null : bands.find(b =>
+      age >= b.minAge && age <= b.maxAge && (b.appliesTo === 'all' || b.appliesTo === saleType));
+    if (band && !band.covered) notCovered.push(age);
+    total += band && band.covered ? applyAgeBand(base, band) : base;
+  }
+  const perPerson = round2(total / pax);
+  return { perPerson, ageRatio: base > 0 ? perPerson / base : 1, notCovered };
 };
 
 /** Does this policy cover the given destination region slug? */
@@ -546,6 +594,14 @@ const QuoteWizard = ({ initialPolicyId = null, initialSearchData = null, initial
 
   const days = tripDays(form.departure, form.returnDate);
 
+  // Every traveller's DOB, in the order the server prices them (insured first).
+  const travellerDobs = useMemo(
+    () => [form.dob, ...(form.dependants || []).slice(0, dependantCount).map(d => d?.dob)],
+    [form.dob, form.dependants, dependantCount]
+  );
+  const priceFor = (policy, bracket) =>
+    priceWithAgeBands(policy, bracket ? bracket.premium : null, travellerDobs, form.passengers, form.departure);
+
   /* Filter + annotate policies */
   const eligiblePolicies = useMemo(() => {
     if (!data?.policies?.nodes) return [];
@@ -555,14 +611,19 @@ const QuoteWizard = ({ initialPolicyId = null, initialSearchData = null, initial
       .map(p => {
         const rawBracket = (p.policyDayPremiums || []).find(b => days >= b.from && days <= b.to) || null;
         const computedBracket = normalizeBracketWithDefaultRate(p, rawBracket);
+        const aged = priceFor(p, computedBracket);
         return {
           ...p,
           computedBracket,
-          computedPremium: computedBracket ? computedBracket.premium : null,
+          computedPremium: computedBracket ? aged.perPerson : null,
+          ageRatio: aged.ageRatio,
+          ageNotCovered: aged.notCovered.length > 0,
         };
       })
+      .filter(p => !p.ageNotCovered)
       .sort((a, b) => (a.computedPremium ?? Infinity) - (b.computedPremium ?? Infinity));
-  }, [data, form.destinationRegion, days, requiresSeniorPolicy]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, form.destinationRegion, days, requiresSeniorPolicy, travellerDobs, form.passengers, form.departure]);
 
   const visiblePolicies = eligiblePolicies.slice(0, visiblePlanCount);
 
@@ -856,7 +917,7 @@ const QuoteWizard = ({ initialPolicyId = null, initialSearchData = null, initial
         {visiblePolicies.map(policy => {
           const prem = policy.computedPremium;
           const total = prem !== null ? prem * form.passengers : null;
-          const usdMeta = getUsdMeta(policy.computedBracket, form.passengers);
+          const usdMeta = getUsdMeta(policy.computedBracket, form.passengers, policy.ageRatio);
           const selected = form.selectedPolicy?.databaseId === policy.databaseId;
           const canSell = !isAgent || policy.agentHasInsurerAgreement !== false;
           return (
@@ -965,9 +1026,10 @@ const QuoteWizard = ({ initialPolicyId = null, initialSearchData = null, initial
 
     const selectedRawBracket = (form.selectedPolicy?.policyDayPremiums || []).find(b => days >= b.from && days <= b.to) || null;
     const selectedBracket = normalizeBracketWithDefaultRate(form.selectedPolicy, selectedRawBracket);
-    const prem  = selectedBracket ? selectedBracket.premium : null;
-    const total = prem !== null ? prem * form.passengers : null;
-    const usdMeta = getUsdMeta(selectedBracket, form.passengers);
+    const selectedAged = priceFor(form.selectedPolicy, selectedBracket);
+    const prem  = selectedBracket ? selectedAged.perPerson : null;
+    const total = prem !== null ? round2(prem * form.passengers) : null;
+    const usdMeta = getUsdMeta(selectedBracket, form.passengers, selectedAged.ageRatio);
     const seniorPolicyValid = !requiresSeniorPolicy || isSeniorPolicy(form.selectedPolicy);
     const agentDisplayFee = isAgent && total !== null ? getAgentDisplayFee(total) : 0;
     const clientFacingTotal = total !== null ? total + agentDisplayFee : null;
@@ -1352,8 +1414,8 @@ const QuoteWizard = ({ initialPolicyId = null, initialSearchData = null, initial
     const selectedPolicy = form.selectedPolicy;
     const selectedRawBracket = (selectedPolicy?.policyDayPremiums || []).find(b => days >= b.from && days <= b.to) || null;
     const selectedBracket = normalizeBracketWithDefaultRate(selectedPolicy, selectedRawBracket);
-    const prem = selectedBracket ? selectedBracket.premium : null;
-    const total = prem !== null ? prem * form.passengers : null;
+    const prem = selectedBracket ? priceFor(selectedPolicy, selectedBracket).perPerson : null;
+    const total = prem !== null ? round2(prem * form.passengers) : null;
     const currency = selectedPolicy?.policyCurrency || CURRENCY;
 
     const stages = [

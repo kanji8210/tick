@@ -318,7 +318,7 @@ const readRestError = async (res, fallback) => {
 
 const AgentDashboard = ({ user, onNavigate }) => {
   const { user: authUser, role } = useAuth();
-  const isAdmin = ['administrator', 'maljani_admin', 'maljani_super_admin', 'maljani_editor'].includes(role || authUser?.role);
+  const isAdmin = ['administrator', 'maljani_super_admin', 'tick_ops_agent', 'tick_finance'].includes(role || authUser?.role);
   const { mobile } = useResponsive();
   const [activeTab, setActiveTab] = useState('overview');
   const [clientSearch, setClientSearch] = useState('');
