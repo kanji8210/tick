@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useMutation, gql } from 'urql';
 import { useResponsive } from '../lib/useResponsive';
+import { getReferenceNumber } from './PolicyFulfillmentWorkspace';
 
 const UPDATE_POLICY_SALE = gql`
   mutation UpdatePolicySale(
@@ -135,7 +136,7 @@ Doctor / Emergency Contact: ${policy.doctorDetails || 'N/A'}${depText}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
           <div>
             <h3 style={{ fontFamily: 'var(--font-display)', fontSize: '1.2rem', fontWeight: 700, margin: 0 }}>
-              Underwriter Operations <span style={{ color: 'var(--gold)', fontSize: '0.85rem' }}>#{policy.id}</span>
+              Underwriter Operations <span style={{ color: 'var(--gold)', fontSize: '0.85rem' }}>{getReferenceNumber(policy)}</span>
             </h3>
             <div style={{ fontSize: '0.78rem', color: 'var(--slate)', marginTop: 2 }}>
               {policy.policyTitle || 'Travel Policy'} · {policy.policyInsurerName || 'Insurer Network'}
@@ -198,8 +199,10 @@ Doctor / Emergency Contact: ${policy.doctorDetails || 'N/A'}${depText}
             >
               <option value="unconfirmed">Pending Entry (Unconfirmed)</option>
               <option value="pending_review">In Review / Processing</option>
-              <option value="approved">Issued & Proof Emailed (Approved)</option>
-              <option value="active">Active (Paid & Released)</option>
+              <option value="submitted_to_insurer">Submitted to Insurer</option>
+              <option value="approved">Issued &amp; Proof Emailed (Approved)</option>
+              <option value="verification_ready">Verification Ready</option>
+              <option value="active">Active (Paid &amp; Released)</option>
               <option value="archived">Archived</option>
             </select>
           </div>

@@ -6,6 +6,7 @@ import ProfileEditModal from './ProfileEditModal';
 import NotificationPanel from './NotificationPanel';
 import PolicyEditModal from './PolicyEditModal';
 import AssignClientModal from './AssignClientModal';
+import PolicyFulfillmentWorkspace, { getReferenceNumber } from './PolicyFulfillmentWorkspace';
 
 /* ═══════════════════════════════════════════════════════════════════
  *  GRAPHQL
@@ -52,16 +53,50 @@ const UPDATE_POLICY_STATUS = gql`
 const MY_POLICIES = gql`
   query MyPolicySales {
     myPolicySales {
-      id policyId policyTitle policyNumber region premium days
-      policyInsurerName
+      id referenceNumber policyId policyTitle policyNumber region premium days
+      policyInsurerId policyInsurerName policyInsurerLogo
+      policyInsurerPortalUrl policyInsurerPortalUsername policyInsurerPortalNotes
       policyDocumentUrl
       departure returnDate passengers insuredNames insuredEmail insuredPhone
       passportNumber insuredDob nationalId insuredAddress countryOfOrigin
       insuredOccupation permanentAddress postalAddress travelPurpose doctorDetails
       dependantsJson agentContactName agentContactDetails
-      amountPaid paymentStatus policyStatus createdAt
+      amountPaid paymentStatus paymentReference policyStatus createdAt
       workflowStatus agentCommissionAmount agentCommissionStatus
       serviceFeeAmount maljaniCommissionAmount netToInsurer
+      insurerPaymentStatus insurerPaymentReference
+    }
+  }
+`;
+
+const MALJANI_INSURERS = gql`
+  query MaljaniInsurers {
+    maljaniInsurers {
+      id
+      name
+      logoUrl
+      website
+      portalUrl
+      portalUsername
+      portalNotes
+    }
+  }
+`;
+
+const UPDATE_INSURER_PORTAL = gql`
+  mutation UpdateInsurerPortalConfig($insurerId: Int!, $portalUrl: String, $portalUsername: String, $portalNotes: String) {
+    maljaniUpdateInsurerPortal(input: {
+      insurerId: $insurerId
+      portalUrl: $portalUrl
+      portalUsername: $portalUsername
+      portalNotes: $portalNotes
+    }) {
+      success
+      message
+      insurerId
+      portalUrl
+      portalUsername
+      portalNotes
     }
   }
 `;
@@ -282,13 +317,15 @@ const readRestError = async (res, fallback) => {
 };
 
 const AgentDashboard = ({ user, onNavigate }) => {
-  const { user: authUser } = useAuth();
+  const { user: authUser, role } = useAuth();
+  const isAdmin = ['administrator', 'maljani_admin', 'maljani_super_admin', 'maljani_editor'].includes(role || authUser?.role);
   const { mobile } = useResponsive();
   const [activeTab, setActiveTab] = useState('overview');
   const [clientSearch, setClientSearch] = useState('');
   const [policyFilter, setPolicyFilter] = useState('all');
   const [commFilter, setCommFilter] = useState('all');
   const [selectedSale, setSelectedSale] = useState(null);
+  const [openSplitScreenOnSelect, setOpenSplitScreenOnSelect] = useState(false);
   const [actionLoading, setActionLoading] = useState(null);
   const [showProfileEdit, setShowProfileEdit] = useState(false);
   const [editPolicy, setEditPolicy] = useState(null);
@@ -305,6 +342,11 @@ const AgentDashboard = ({ user, onNavigate }) => {
   const [settingsFeedback, setSettingsFeedback] = useState(null);
   const [savingSettings, setSavingSettings] = useState(false);
 
+  // Admin Insurer Portal Configuration state
+  const [insurerPortalDrafts, setInsurerPortalDrafts] = useState({});
+  const [savingInsurerId, setSavingInsurerId] = useState(null);
+  const [insurerPortalMsg, setInsurerPortalMsg] = useState({});
+
   // Claims & Refunds state
   const [claimsList, setClaimsList] = useState([]);
   const [claimsLoading, setClaimsLoading] = useState(false);
@@ -319,6 +361,7 @@ const AgentDashboard = ({ user, onNavigate }) => {
 
   const [, execUpdateStatus] = useMutation(UPDATE_POLICY_STATUS);
   const [, execUpdateAgentSettings] = useMutation(UPDATE_AGENT_DISPLAY_SETTINGS);
+  const [, execUpdateInsurerPortal] = useMutation(UPDATE_INSURER_PORTAL);
 
   const APP_SECRET = import.meta.env.VITE_APP_SECRET ?? '';
   const restHeaders = () => {
@@ -397,13 +440,23 @@ const AgentDashboard = ({ user, onNavigate }) => {
     }
   };
 
-  const handleProceedToPayment = async (saleId) => {
+  const handleProceedToPayment = async (saleOrId) => {
+    const saleObj = typeof saleOrId === 'object' && saleOrId !== null ? saleOrId : null;
+    const saleId = saleObj ? saleObj.id : saleOrId;
     setActionLoading(saleId);
     try {
+      const payload = {
+        saleId: toNumericId(saleId),
+        callbackUrl: `${window.location.origin}/payment/return`,
+      };
+      if (saleObj) {
+        payload.referenceNumber = getReferenceNumber(saleObj);
+        if (saleObj.policyNumber) payload.policyNumber = saleObj.policyNumber;
+      }
       const res = await fetch(`${WP_REST_BASE}/maljani/v1/initiate-payment`, {
         method: 'POST',
         headers: { ...restHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ saleId: toNumericId(saleId) }),
+        body: JSON.stringify(payload),
       });
       if (!res.ok) throw new Error(await readRestError(res, 'Payment initiation failed'));
       const data = await res.json();
@@ -477,8 +530,9 @@ const AgentDashboard = ({ user, onNavigate }) => {
   };
 
   const [dashResult] = useQuery({ query: AGENCY_DASHBOARD, pause: !authUser?.token });
-  const [polResult]  = useQuery({ query: MY_POLICIES, pause: !authUser?.token });
+  const [polResult, reexecutePolicies]  = useQuery({ query: MY_POLICIES, pause: !authUser?.token });
   const [settingsResult] = useQuery({ query: AGENT_DISPLAY_SETTINGS, pause: !authUser?.token });
+  const [insurersResult, reexecuteInsurers] = useQuery({ query: MALJANI_INSURERS, pause: !authUser?.token });
 
   const loading = dashResult.fetching || polResult.fetching || settingsResult.fetching;
   const error   = dashResult.error?.message || polResult.error?.message || settingsResult.error?.message || null;
@@ -492,6 +546,48 @@ const AgentDashboard = ({ user, onNavigate }) => {
   const topProducts = dash?.topProducts || [];
   const policies = useMemo(() => polResult.data?.myPolicySales || [], [polResult.data?.myPolicySales]);
   const agentDisplaySettings = settingsResult.data?.agentDisplaySettings;
+  const insurersList = useMemo(() => insurersResult.data?.maljaniInsurers || [], [insurersResult.data?.maljaniInsurers]);
+
+  useEffect(() => {
+    if (!insurersList.length) return;
+    setInsurerPortalDrafts(prev => {
+      const next = { ...prev };
+      insurersList.forEach(ins => {
+        if (!next[ins.id]) {
+          next[ins.id] = {
+            portalUrl: ins.portalUrl || '',
+            portalUsername: ins.portalUsername || '',
+            portalNotes: ins.portalNotes || '',
+          };
+        }
+      });
+      return next;
+    });
+  }, [insurersList]);
+
+  const handleSaveInsurerPortal = async (insurerId) => {
+    const draft = insurerPortalDrafts[insurerId] || { portalUrl: '', portalNotes: '' };
+    setSavingInsurerId(insurerId);
+    setInsurerPortalMsg(prev => ({ ...prev, [insurerId]: null }));
+    try {
+      const res = await execUpdateInsurerPortal({
+        insurerId: parseInt(insurerId, 10),
+        portalUrl: (draft.portalUrl || '').trim(),
+        portalUsername: (draft.portalUsername || '').trim(),
+        portalNotes: (draft.portalNotes || '').trim(),
+      });
+      if (res.error) throw new Error(res.error.message.replace(/\[GraphQL\]\s?/g, ''));
+      const payload = res.data?.maljaniUpdateInsurerPortal;
+      if (!payload?.success) throw new Error(payload?.message || 'Could not update insurer portal.');
+      setInsurerPortalMsg(prev => ({ ...prev, [insurerId]: { type: 'success', text: 'Saved portal configuration.' } }));
+      reexecuteInsurers({ requestPolicy: 'network-only' });
+      reexecutePolicies({ requestPolicy: 'network-only' });
+    } catch (err) {
+      setInsurerPortalMsg(prev => ({ ...prev, [insurerId]: { type: 'error', text: err.message || 'Save failed.' } }));
+    } finally {
+      setSavingInsurerId(null);
+    }
+  };
 
   useEffect(() => {
     if (!agentDisplaySettings) return;
@@ -741,14 +837,40 @@ const AgentDashboard = ({ user, onNavigate }) => {
               }}>← Back</button>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <h3 style={{ fontFamily: 'var(--font-display)', fontSize: mobile ? '1.1rem' : '1.3rem', fontWeight: 800, margin: 0, display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-                  <span style={{ color: 'var(--gold)' }}>{s.policyNumber || '—'}</span>
+                  <span style={{ color: 'var(--gold)' }}>{getReferenceNumber(s)}</span>
+                  {s.policyNumber ? (
+                    <span style={{ fontSize: '0.82rem', fontWeight: 700, color: '#4ade80', background: 'rgba(34,197,94,0.12)', border: '1px solid rgba(34,197,94,0.28)', padding: '0.18rem 0.6rem', borderRadius: '6px' }}>
+                      Policy #: {s.policyNumber}
+                    </span>
+                  ) : (
+                    <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#fbbf24', background: 'rgba(245,158,11,0.12)', border: '1px solid rgba(245,158,11,0.25)', padding: '0.18rem 0.55rem', borderRadius: '6px' }}>
+                      Policy # Pending Insurer
+                    </span>
+                  )}
                   <Badge {...ps} />
                 </h3>
                 <p style={{ margin: '0.2rem 0 0', color: 'var(--text-muted)', fontSize: '0.78rem' }}>
-                  {s.policyTitle || 'Policy'} · {s.region || '—'} · Created {fmtDate(s.createdAt)}
+                  {s.policyTitle || 'Policy'} · {s.policyInsurerName || 'Insurer'} · {s.region || '—'} · Created {fmtDate(s.createdAt)}
                 </p>
               </div>
             </div>
+
+            {/* ── Docked Split-Screen Fulfillment Workspace + One-Click Copy Card + Data Entry ── */}
+            <PolicyFulfillmentWorkspace
+              sale={s}
+              isAdmin={isAdmin}
+              restHeaders={restHeaders}
+              autoOpenSplitScreen={openSplitScreenOnSelect}
+              onSplitScreenClosed={() => setOpenSplitScreenOnSelect(false)}
+              onUpdated={(updated) => {
+                setSelectedSale(updated);
+                reexecutePolicies({ requestPolicy: 'network-only' });
+              }}
+              onPortalConfigSaved={() => {
+                reexecuteInsurers({ requestPolicy: 'network-only' });
+                reexecutePolicies({ requestPolicy: 'network-only' });
+              }}
+            />
 
             {/* Actions bar */}
             <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -767,7 +889,7 @@ const AgentDashboard = ({ user, onNavigate }) => {
                 }}>→ Assign to Client</button>
               )}
               {isUnpaid && (
-                <button disabled={loading} onClick={() => handleProceedToPayment(s.id)} style={{
+                <button disabled={loading} onClick={() => handleProceedToPayment(s)} style={{
                   background: 'linear-gradient(135deg, var(--gold), #b8941f)',
                   border: 'none', borderRadius: '8px', padding: '0.5rem 1.2rem', cursor: loading ? 'wait' : 'pointer',
                   color: '#0f172a', fontSize: '0.78rem', fontWeight: 800, opacity: loading ? 0.6 : 1,
@@ -1018,7 +1140,12 @@ const AgentDashboard = ({ user, onNavigate }) => {
                     return (
                       <tr key={p.id} style={{ cursor: 'pointer' }} onClick={() => setSelectedSale(p)}>
                         <td style={tdStyle}>{p.insuredNames || '—'}</td>
-                        <td style={tdStyle}><span style={{ color: 'var(--gold)', fontWeight: 600 }}>{p.policyNumber}</span></td>
+                        <td style={tdStyle}>
+                          <div style={{ color: 'var(--gold)', fontWeight: 700, fontSize: '0.78rem' }}>{getReferenceNumber(p)}</div>
+                          <div style={{ fontSize: '0.68rem', color: p.policyNumber ? '#4ade80' : 'var(--text-muted)' }}>
+                            {p.policyNumber || 'Awaiting Insurer #'}
+                          </div>
+                        </td>
                         <td style={tdStyle}>{fmtDate(p.departure)}</td>
                         <td style={{ ...tdStyle, fontWeight: 700 }}>{fmtKES(p.amountPaid)}</td>
                         <td style={tdStyle}><Badge {...ps} /></td>
@@ -1189,7 +1316,7 @@ const AgentDashboard = ({ user, onNavigate }) => {
           <div style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 780 }}>
               <thead>
-                <tr>{['POLICY #','CLIENT','PRODUCT','DEPARTURE','RETURN','PREMIUM','PAYMENT','STATUS','ACTIONS'].map(h => <th key={h} style={thStyle}>{h}</th>)}</tr>
+                <tr>{['REF / POLICY #','CLIENT','PRODUCT','DEPARTURE','RETURN','PREMIUM','PAYMENT','STATUS','ACTIONS'].map(h => <th key={h} style={thStyle}>{h}</th>)}</tr>
               </thead>
               <tbody>
                 {filteredPolicies.map(p => {
@@ -1201,25 +1328,30 @@ const AgentDashboard = ({ user, onNavigate }) => {
                   return (
                     <tr key={p.id} style={{ cursor: 'pointer', background: isSelf ? 'rgba(245,158,11,0.04)' : 'transparent' }} onClick={() => setSelectedSale(p)}>
                       <td style={tdStyle}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
-                          <span style={{ color: 'var(--gold)', fontWeight: 600, fontSize: '0.78rem' }}>{p.policyNumber || 'Pending'}</span>
-                          {p.policyDocumentUrl && (
-                            <a
-                              href={p.policyDocumentUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={e => e.stopPropagation()}
-                              title="Open Official Policy Document (Google Storage)"
-                              style={{
-                                display: 'inline-flex', alignItems: 'center', gap: '0.2rem',
-                                padding: '0.15rem 0.45rem', borderRadius: '4px',
-                                fontSize: '0.62rem', fontWeight: 700,
-                                color: '#60a5fa', background: 'rgba(59,130,246,0.15)', textDecoration: 'none',
-                              }}
-                            >
-                              📄 Doc ↗
-                            </a>
-                          )}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.18rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                            <span style={{ color: 'var(--gold)', fontWeight: 700, fontSize: '0.78rem' }}>{getReferenceNumber(p)}</span>
+                            {p.policyDocumentUrl && (
+                              <a
+                                href={p.policyDocumentUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={e => e.stopPropagation()}
+                                title="Open Official Policy Document (Google Storage / PDF)"
+                                style={{
+                                  display: 'inline-flex', alignItems: 'center', gap: '0.2rem',
+                                  padding: '0.12rem 0.42rem', borderRadius: '4px',
+                                  fontSize: '0.62rem', fontWeight: 700,
+                                  color: '#60a5fa', background: 'rgba(59,130,246,0.15)', textDecoration: 'none',
+                                }}
+                              >
+                                📄 Doc ↗
+                              </a>
+                            )}
+                          </div>
+                          <span style={{ fontSize: '0.68rem', fontWeight: 600, color: p.policyNumber ? '#4ade80' : 'var(--text-muted)' }}>
+                            {p.policyNumber ? `Policy: ${p.policyNumber}` : '⏳ Awaiting Insurer #'}
+                          </span>
                         </div>
                       </td>
                       <td style={tdStyle}>
@@ -1239,7 +1371,19 @@ const AgentDashboard = ({ user, onNavigate }) => {
                       <td style={tdStyle}><span style={{ color: pay.color, fontWeight: 700, fontSize: '0.75rem' }}>{pay.label}</span></td>
                       <td style={tdStyle}><Badge {...ps} /></td>
                       <td style={tdStyle}>
-                        <div style={{ display: 'flex', gap: '0.3rem' }} onClick={e => e.stopPropagation()}>
+                        <div style={{ display: 'flex', gap: '0.3rem', flexWrap: 'wrap' }} onClick={e => e.stopPropagation()}>
+                          <button
+                            title="Open split-screen processing workspace (Left: Client Info | Right: Insurer Portal)"
+                            onClick={() => { setOpenSplitScreenOnSelect(true); setSelectedSale(p); }}
+                            style={{
+                              background: 'linear-gradient(135deg, var(--gold, #f6a623), #d9820b)',
+                              border: 'none', borderRadius: '6px',
+                              padding: '0.3rem 0.6rem', cursor: 'pointer', color: '#0f172a',
+                              fontSize: '0.68rem', fontWeight: 800, whiteSpace: 'nowrap',
+                            }}
+                          >
+                            ⚡ Start Processing
+                          </button>
                           <button title="Print invoice" onClick={() => handleViewPaymentDocument(p.id, 'invoice')} style={{
                             background: 'rgba(59,130,246,0.12)', border: 'none', borderRadius: '6px',
                             padding: '0.3rem 0.55rem', cursor: 'pointer', color: '#93c5fd',
@@ -1791,6 +1935,149 @@ const AgentDashboard = ({ user, onNavigate }) => {
               {savingSettings ? 'Saving…' : 'Save Settings'}
             </button>
           </div>
+        </div>
+      )}
+
+      {/* ═══════════════════════════════════════════════════
+       *  ADMIN: INSURER PORTAL CONFIGURATION (Inside Settings Tab)
+       * ═══════════════════════════════════════════════════ */}
+      {!selectedSale && activeTab === 'settings' && isAdmin && (
+        <div style={{ ...cardStyle, padding: mobile ? '1.25rem' : '1.75rem', maxWidth: 920 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '1rem', flexWrap: 'wrap', marginBottom: '1.25rem' }}>
+            <div>
+              <h3 style={{ fontFamily: 'var(--font-display)', fontSize: '1.15rem', fontWeight: 700, margin: 0 }}>
+                Insurer Portal Configuration <span style={{ color: 'var(--text-muted)', fontSize: '0.8rem', fontWeight: 400 }}>({insurersList.length})</span>
+              </h3>
+              <p style={{ color: 'var(--text-muted)', fontSize: '0.8rem', margin: '0.35rem 0 0', lineHeight: 1.5 }}>
+                Configure each insurer&apos;s direct data-entry portal URL and optional navigation hints. CRM staff use these links to launch the insurer portal in a docked split-screen window.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => reexecuteInsurers({ requestPolicy: 'network-only' })}
+              style={{
+                background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.14)',
+                borderRadius: '8px', padding: '0.45rem 0.85rem', color: '#fff',
+                fontSize: '0.74rem', fontWeight: 600, cursor: 'pointer',
+              }}
+            >
+              ↻ Refresh Insurers
+            </button>
+          </div>
+
+          {insurersResult.fetching && insurersList.length === 0 ? (
+            <div style={{ color: 'var(--text-muted)', fontSize: '0.84rem', padding: '1rem 0' }}>Loading insurer profiles…</div>
+          ) : insurersList.length === 0 ? (
+            <div style={{ color: 'var(--text-muted)', fontSize: '0.84rem', padding: '1rem 0' }}>No insurer profiles found.</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              {insurersList.map(ins => {
+                const draft = insurerPortalDrafts[ins.id] || { portalUrl: ins.portalUrl || '', portalNotes: ins.portalNotes || '' };
+                const isSaving = savingInsurerId === ins.id;
+                const msg = insurerPortalMsg[ins.id];
+                const hasConfiguredUrl = Boolean(ins.portalUrl);
+
+                return (
+                  <div
+                    key={ins.id}
+                    style={{
+                      padding: '1rem 1.15rem', borderRadius: '12px',
+                      background: 'rgba(255,255,255,0.03)',
+                      border: hasConfiguredUrl ? '1px solid rgba(34,197,94,0.22)' : '1px solid rgba(245,158,11,0.28)',
+                      display: 'flex', flexDirection: 'column', gap: '0.75rem',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                        {ins.logoUrl ? (
+                          <img src={ins.logoUrl} alt={ins.name} style={{ width: 28, height: 28, borderRadius: '6px', objectFit: 'contain', background: '#fff', padding: '2px' }} />
+                        ) : (
+                          <span style={{ width: 28, height: 28, borderRadius: '6px', background: 'rgba(246,166,35,0.14)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.85rem' }}>🏦</span>
+                        )}
+                        <strong style={{ fontSize: '0.9rem', color: '#fff' }}>{ins.name}</strong>
+                      </div>
+                      <Badge
+                        label={hasConfiguredUrl ? 'Portal Configured' : 'Portal URL Missing'}
+                        color={hasConfiguredUrl ? '#22c55e' : '#f59e0b'}
+                        bg={hasConfiguredUrl ? 'rgba(34,197,94,0.12)' : 'rgba(245,158,11,0.14)'}
+                      />
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: mobile ? '1fr' : '1.3fr 0.9fr 1fr', gap: '0.75rem' }}>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                        <span style={{ fontSize: '0.67rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                          Portal URL (portalUrl)
+                        </span>
+                        <input
+                          type="url"
+                          value={draft.portalUrl}
+                          onChange={e => setInsurerPortalDrafts(prev => ({
+                            ...prev,
+                            [ins.id]: { ...draft, portalUrl: e.target.value },
+                          }))}
+                          placeholder="https://portal.insurer.com/login"
+                          style={inputStyle}
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                        <span style={{ fontSize: '0.67rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                          Login Email / Agent Code
+                        </span>
+                        <input
+                          type="text"
+                          value={draft.portalUsername || ''}
+                          onChange={e => setInsurerPortalDrafts(prev => ({
+                            ...prev,
+                            [ins.id]: { ...draft, portalUsername: e.target.value },
+                          }))}
+                          placeholder="e.g. ops@tick.co.ke or TIC-042"
+                          style={inputStyle}
+                        />
+                      </label>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                        <span style={{ fontSize: '0.67rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase' }}>
+                          Portal Notes / Hints (portalNotes)
+                        </span>
+                        <input
+                          type="text"
+                          value={draft.portalNotes}
+                          onChange={e => setInsurerPortalDrafts(prev => ({
+                            ...prev,
+                            [ins.id]: { ...draft, portalNotes: e.target.value },
+                          }))}
+                          placeholder="e.g. Travel → Individual → Issue Policy"
+                          style={inputStyle}
+                        />
+                      </label>
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                      <div style={{ fontSize: '0.74rem' }}>
+                        {msg && (
+                          <span style={{ color: msg.type === 'success' ? '#4ade80' : '#f87171', fontWeight: 600 }}>
+                            {msg.type === 'success' ? '✓ ' : '✕ '}{msg.text}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={() => handleSaveInsurerPortal(ins.id)}
+                        style={{
+                          background: 'linear-gradient(135deg, var(--gold, #d4af37), #b8941f)',
+                          border: 'none', borderRadius: '8px', padding: '0.48rem 1rem',
+                          color: '#0f172a', fontSize: '0.74rem', fontWeight: 800,
+                          cursor: isSaving ? 'wait' : 'pointer', opacity: isSaving ? 0.65 : 1,
+                        }}
+                      >
+                        {isSaving ? 'Saving…' : 'Save Portal Config'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
